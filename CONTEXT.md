@@ -16,8 +16,8 @@ struktur/data/Firestore-schema-ändringar (kontrakt i `AGENTS.md`).
 - **firebase@10**: Firestore + Auth (email/password) + Storage.
 - `cytoscape` + `cytoscape-dagre` (släktträd), `tesseract.js` 5 (OCR),
   `lucide-vue-next` (ikoner).
-- ESLint 10 (flat config, `eslint-plugin-vue`) + Prettier — konfigurerade men
-  **inga tester** finns.
+- ESLint 10 (flat config, `eslint-plugin-vue`) + Prettier. **Vitest 3** för
+  datalagret (`test/sims.test.js`, låtsas-Firestore i minnet).
 
 ## Filstruktur (alla filer)
 
@@ -30,7 +30,7 @@ firestore.rules            6 samlingar, se nedan (create kräver numera auth —
 firestore.indexes.json     Tom (inga sammansatta index)
 storage.rules              read: true (PUBLIC!), write: inloggad + image/* < 5 MB
 .firebaserc                Firebase-projekt
-.github/workflows/deploy.yml   CI: push till main → npm ci → .env från secrets → build → deploy hosting
+.github/workflows/deploy.yml   CI: push till main → npm ci → test → .env från secrets → build → deploy hosting
 .env.example               6 VITE_FIREBASE_*-nycklar (INGEN VITE_APP_PASSWORD)
 docs/                      PRD.md, ROADMAP.md, AUDIT.md, NEXT_STEPS.md (stale planering)
 public/                    plumbob.svg + sims-music.mp3 (total 57 MB)
@@ -38,12 +38,12 @@ public/                    plumbob.svg + sims-music.mp3 (total 57 MB)
 
 src/
   main.js                  createApp, Pinia, router, global errorHandler (18 rader)
-  App.vue                  router-view + <MusicPlayer v-if="authStore.isAuthenticated">
+  App.vue                  router-view + MusicPlayer och SaveStatus när man är inloggad. Hämtar datan vid inloggning
   style.css                466 rader, sims-tema (Nunito, grönt/vitt ljusläge)
   router/index.js          Alla routes + guard: auth → /login, onboarding → /onboarding
   stores/
     auth.js                Firebase email/password, session i localStorage (77 rader)
-    sims.js                HELA data-store: CRUD för alla 6 samlingar (532 rader)
+    sims.js                HELA data-store: CRUD för alla 6 samlingar (~300 rader)
   services/
     firebase.js            ENDA Firebase-init-platsen (db, storage, auth)
     ocrService.js          Tesseract (dynamisk import, eng+swe) + parseSimData (240 rader)
@@ -60,6 +60,7 @@ src/
                            FloorPlan (363), NotFound
   components/
     MusicPlayer.vue        HTML <audio src="/sims-music.mp3"> (208 r), volume i localStorage
+    SaveStatus.vue         Besked med Try again när något inte gick att spara eller hämta
     ProfilePicker.vue      Profil-växlare (isolering via profileId)
     FloorPlanCanvas.vue / FloorSwitcher.vue / AnnotationPanel.vue
     SimAvatar.vue / AppHeader.vue / Modal.vue / icons/PlumbobIcon.vue
@@ -90,13 +91,17 @@ beforeEach: requiresAuth && !isAuthenticated → /login
 ### Dataflöde (stores/sims.js)
 
 ```
-initializeData(): fetchProfiles → Promise.all(fetch{Worlds,Houses,Sims,Relationships,DiaryEntries})
-                  ALLT hämtas i minnet vid start (getDocs, ingen onSnapshot/pagination)
-CRUD: addDoc/updateDoc → lokal state uppdateras parallellt
+initializeData(): anropas i App.vue vid inloggning och omladdning, och av Dashboard.
+                  ALLT hämtas i minnet en gång (6 getDocs, ingen onSnapshot/pagination) och
+                  hämtas om först när det är fem minuter gammalt (FRESH_FOR_MS)
+saved + waiting:  saved är det databasen har, waiting är ändringar på väg dit. Skärmen visar
+                  saved med waiting ovanpå, så en ändring syns direkt och försvinner av sig själv
+                  om databasen nekar. Nekade ändringar hamnar i failed (SaveStatus: Try again / Skip)
+add/update/remove: de enda vägarna in. add skapar dokumentets id lokalt. De väntar inte på databasen
 deleteWorld/deleteHouse/deleteSim: writeBatch med KASKAD (relationer + dagbok + barn)
 Profil-isolering: varje doc får profileId; matchesProfile() filtrerar,
                   'default' = saknar profileId eller === 'default'
-switchProfile(): sätter localStorage simaja_profile + refetchar allt
+switchProfile(): sätter localStorage simaja_profile. Alla profiler finns i minnet, inget hämtas om
 uploadImage(file, path): Storage uploadBytes → getDownloadURL
 ```
 
@@ -143,6 +148,7 @@ cp .env.example .env   # fyll i Firebase-keys
 npm run dev            # vite, localhost:5173
 npm run build          # produktion till dist/
 npm run lint           # eslint src/ (finns även lint:fix, format)
+npm test               # vitest, datalagret mot en låtsas-Firestore
 
 # Deploy (manuell)
 firebase deploy --only hosting:simaja     # live på simaja.web.app
@@ -152,13 +158,15 @@ kod=opencode; server=npm run dev
 deploy=git add -A && git commit -m 'uppdatering' && git push origin main
 ```
 
-CI: push till `main` → GitHub Actions (Node 20, `npm ci`, `.env` från GitHub
+CI: push till `main` → GitHub Actions (Node 20, `npm ci`, `npm test`, `.env` från GitHub
 secrets `VITE_FIREBASE_*` + `FIREBASE_SERVICE_ACCOUNT`) → Firebase Hosting.
 
 ## Gotchas (verifierade mot koden)
 
-- **Inga tester** — ingen testramverk konfigurerad. Lint är enda grinden.
-- **sims.js är monolitisk** (532 rader): all CRUD för alla 6 samlingar i en
+- **Testerna täcker bara sims.js.** Vyerna har inga tester. Testa ändringar där i webbläsaren.
+- **Store-funktionerna väntar inte på databasen**: en `catch` i ett formulär fångar bara
+  bilduppladdningen. Fel vid sparning visas av SaveStatus.
+- **sims.js är monolitisk**: all CRUD för alla 6 samlingar i en
   Pinia-store. Ny samling = ändra här + firestore.rules + regler-deploy.
 - **Inte PWA**: ingen manifest/service-worker — bygg inte in påståenden om offline.
 - **Storage `read: if true`** — alla uppladdade bilder är publikt läsbara.
@@ -170,7 +178,7 @@ secrets `VITE_FIREBASE_*` + `FIREBASE_SERVICE_ACCOUNT`) → Firebase Hosting.
 - **deploy.yml ↔ .env.example mismatch**: workflown skriver `VITE_APP_PASSWORD`
   som .env.example saknar. Odådligt men ofarligt (koden använder bara Firebase-Auth).
 - **Kaskad-radering bygger på in-memory state**: deleteWorld/House/Sim hittar
-  barn via ref-arrayerna — data måste vara fetchad först (initializeData).
+  barn i listorna i minnet — data måste vara hämtad först (initializeData).
 - **OCR-flödet har worker-livscykel**: `initWorker(onProgress)` / `terminateWorker()`
   i ocrService — Tesseract-worker skapas vid behov, dödas efter import.
 - **auth.js har död import**: `onAuthStateChanged` importeras men anropas aldrig

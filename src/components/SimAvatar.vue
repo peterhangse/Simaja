@@ -9,6 +9,7 @@
     >
       <img
         v-if="sim?.imageUrl"
+        loading="lazy"
         :src="sim.imageUrl"
         :alt="sim?.name"
         class="w-full h-full object-cover"

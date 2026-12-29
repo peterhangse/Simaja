@@ -293,9 +293,8 @@ function setPlannedFilter() {
   localStorage.setItem('simaja_filter_status', 'planned')
 }
 
-onMounted(async () => {
-  await simsStore.initializeData()
-})
+// Reads again only when the data is a few minutes old
+onMounted(() => simsStore.initializeData())
 
 function onWorldSaved() {
   showAddWorldModal.value = false

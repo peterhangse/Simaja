@@ -1,30 +1,42 @@
 import { defineStore } from 'pinia'
-import { ref, computed } from 'vue'
+import { ref, shallowRef, computed } from 'vue'
 import { db, storage } from '@/services/firebase'
-import { 
-  collection, 
-  doc, 
-  getDocs, 
-  addDoc, 
-  updateDoc, 
-  deleteDoc, 
-  writeBatch,
-  query,
-  orderBy
-} from 'firebase/firestore'
+import { collection, doc, getDocs, setDoc, updateDoc, writeBatch } from 'firebase/firestore'
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage'
+
+const COLLECTIONS = ['worlds', 'houses', 'sims', 'relationships', 'diary', 'profiles']
+
+// How long the loaded data is used before a visit to the dashboard reads it again
+const FRESH_FOR_MS = 5 * 60 * 1000
 
 export const useSimsStore = defineStore('sims', () => {
   // State
-  const worlds = ref([])
-  const houses = ref([])
-  const sims = ref([])
-  const relationships = ref([])
-  const diaryEntries = ref([])
-  const profiles = ref([])
+  // `saved` is what the database has. `waiting` holds the changes that are on their way there.
+  // Everything on screen is `saved` with the waiting changes on top, so a change shows at once
+  // and disappears again by itself if the database says no.
+  const saved = shallowRef(Object.fromEntries(COLLECTIONS.map(name => [name, []])))
+  const waiting = shallowRef([])
+  const failed = shallowRef([])
   const activeProfileId = ref(localStorage.getItem('simaja_profile') || 'default')
-  const isLoading = ref(false)
-  const error = ref(null)
+  const isLoading = ref(true)
+  const loadError = ref(null)
+  let loadedAt = 0
+  let loading = null
+
+  const shown = computed(() => waiting.value.reduce((docs, change) => change.apply(docs), saved.value))
+  const hasUnsaved = computed(() => waiting.value.length > 0 || failed.value.length > 0)
+
+  // All save files are in memory. These show the active one, so switching needs no new read.
+  const inProfile = (name) => computed(() => shown.value[name].filter(d => matchesProfile(d.profileId)))
+  const worldsInProfile = inProfile('worlds')
+  const worlds = computed(() => [...worldsInProfile.value].sort((a, b) => (a.order || 0) - (b.order || 0)))
+  const houses = inProfile('houses')
+  const sims = inProfile('sims')
+  const relationships = inProfile('relationships')
+  const diaryEntries = inProfile('diary')
+  const profiles = computed(() => shown.value.profiles.some(p => p.id === 'default')
+    ? shown.value.profiles
+    : [{ id: 'default', name: 'Default Save' }, ...shown.value.profiles])
 
   // Profile helper — matches documents to active profile
   function matchesProfile(docProfileId) {
@@ -66,325 +78,115 @@ export const useSimsStore = defineStore('sims', () => {
   const activeSims = computed(() => sims.value.filter(s => s.status !== 'planned'))
   const plannedSims = computed(() => sims.value.filter(s => s.status === 'planned'))
 
-  // Actions - Worlds
-  async function fetchWorlds() {
-    isLoading.value = true
+  // Saving
+  // Shows the change, sends it, and keeps it in `failed` if it was refused, so nothing typed is lost.
+  async function save(change) {
+    waiting.value = [...waiting.value, change]
+    let error = null
     try {
-      const snapshot = await getDocs(collection(db, 'worlds'))
-      worlds.value = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(w => matchesProfile(w.profileId))
-        .sort((a, b) => (a.order || 0) - (b.order || 0))
+      await change.send()
     } catch (err) {
-      error.value = err.message
-      console.error('Error fetching worlds:', err)
-    } finally {
-      isLoading.value = false
+      console.error('Could not save:', err)
+      error = err
     }
+    if (error) {
+      failed.value = [...failed.value, change]
+      loadedAt = 0 // read the database again on the next visit
+    } else {
+      saved.value = change.apply(saved.value)
+    }
+    waiting.value = waiting.value.filter(c => c !== change)
   }
 
-  async function addWorld(worldData) {
-    try {
-      const docRef = await addDoc(collection(db, 'worlds'), {
-        ...worldData,
-        profileId: activeProfileId.value,
-        order: worlds.value.length,
-        createdAt: new Date().toISOString()
-      })
-      const newWorld = { id: docRef.id, ...worldData, order: worlds.value.length }
-      worlds.value.push(newWorld)
-      return newWorld
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
+  function retryFailed() {
+    const changes = failed.value
+    failed.value = []
+    return Promise.all(changes.map(save))
   }
 
-  async function updateWorld(id, worldData) {
-    try {
-      await updateDoc(doc(db, 'worlds', id), worldData)
-      const index = worlds.value.findIndex(w => w.id === id)
-      if (index !== -1) {
-        worlds.value[index] = { ...worlds.value[index], ...worldData }
+  function dismissFailed() {
+    failed.value = []
+  }
+
+  // The form that sent the data can be edited again, so the store keeps its own copy.
+  const copy = (data) => JSON.parse(JSON.stringify(data))
+
+  function add(name, data) {
+    const target = doc(collection(db, name)) // the id is made here, so the item can be used at once
+    const content = copy(data)
+    const item = { id: target.id, ...content }
+    save({
+      apply: docs => ({ ...docs, [name]: [...docs[name].filter(d => d.id !== item.id), item] }),
+      send: async () => setDoc(target, content)
+    })
+    return item
+  }
+
+  function update(name, id, data) {
+    const content = copy(data)
+    save({
+      apply: docs => ({ ...docs, [name]: docs[name].map(d => (d.id === id ? { ...d, ...content } : d)) }),
+      send: async () => updateDoc(doc(db, name, id), content)
+    })
+  }
+
+  // Removes documents from several collections at once: all or nothing.
+  function remove(idsByCollection) {
+    const entries = Object.entries(idsByCollection).map(([name, ids]) => [name, new Set(ids)])
+    save({
+      apply: docs => entries.reduce(
+        (all, [name, ids]) => ({ ...all, [name]: all[name].filter(d => !ids.has(d.id)) }), docs),
+      send: async () => {
+        const batch = writeBatch(db)
+        entries.forEach(([name, ids]) => ids.forEach(id => batch.delete(doc(db, name, id))))
+        await batch.commit()
       }
-    } catch (err) {
-      error.value = err.message
-      throw err
+    })
+  }
+
+  const inActiveProfile = (data) => ({
+    ...data,
+    profileId: activeProfileId.value,
+    createdAt: new Date().toISOString()
+  })
+
+  // What goes when these sims are deleted: the sims, their relationships and their diary
+  function simsAndTheirData(simIds) {
+    const ids = new Set(simIds)
+    return {
+      relationships: relationships.value.filter(r => ids.has(r.sim1Id) || ids.has(r.sim2Id)).map(r => r.id),
+      diary: diaryEntries.value.filter(d => ids.has(d.simId)).map(d => d.id),
+      sims: simIds
     }
   }
 
-  async function deleteWorld(id) {
-    try {
-      const batch = writeBatch(db)
-      
-      // Find all houses in this world
-      const worldHouses = houses.value.filter(h => h.worldId === id)
-      const worldHouseIds = worldHouses.map(h => h.id)
-      
-      // Find all sims in those houses
-      const worldSims = sims.value.filter(s => worldHouseIds.includes(s.houseId))
-      const worldSimIds = worldSims.map(s => s.id)
-      
-      // Delete relationships involving these sims
-      const affectedRels = relationships.value.filter(r => 
-        worldSimIds.includes(r.sim1Id) || worldSimIds.includes(r.sim2Id)
-      )
-      affectedRels.forEach(r => batch.delete(doc(db, 'relationships', r.id)))
-      
-      // Delete diary entries for these sims
-      const affectedDiary = diaryEntries.value.filter(d => worldSimIds.includes(d.simId))
-      affectedDiary.forEach(d => batch.delete(doc(db, 'diary', d.id)))
-      
-      // Delete the sims
-      worldSims.forEach(s => batch.delete(doc(db, 'sims', s.id)))
-      
-      // Delete the houses
-      worldHouses.forEach(h => batch.delete(doc(db, 'houses', h.id)))
-      
-      // Delete the world
-      batch.delete(doc(db, 'worlds', id))
-      
-      await batch.commit()
-      
-      // Update local state
-      relationships.value = relationships.value.filter(r => !affectedRels.find(ar => ar.id === r.id))
-      diaryEntries.value = diaryEntries.value.filter(d => !affectedDiary.find(ad => ad.id === d.id))
-      sims.value = sims.value.filter(s => !worldSimIds.includes(s.id))
-      houses.value = houses.value.filter(h => !worldHouseIds.includes(h.id))
-      worlds.value = worlds.value.filter(w => w.id !== id)
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
+  // Actions - Worlds
+  const addWorld = (data) => add('worlds', { ...inActiveProfile(data), order: worlds.value.length })
+  const updateWorld = (id, data) => update('worlds', id, data)
+
+  function deleteWorld(id) {
+    const houseIds = getHousesByWorld.value(id).map(h => h.id)
+    remove({ ...simsAndTheirData(getSimsByWorld.value(id).map(s => s.id)), houses: houseIds, worlds: [id] })
   }
 
   // Actions - Houses
-  async function fetchHouses() {
-    isLoading.value = true
-    try {
-      const snapshot = await getDocs(collection(db, 'houses'))
-      houses.value = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(h => matchesProfile(h.profileId))
-    } catch (err) {
-      error.value = err.message
-    } finally {
-      isLoading.value = false
-    }
-  }
+  const addHouse = (data) => add('houses', inActiveProfile(data))
+  const updateHouse = (id, data) => update('houses', id, data)
 
-  async function addHouse(houseData) {
-    try {
-      const docRef = await addDoc(collection(db, 'houses'), {
-        ...houseData,
-        profileId: activeProfileId.value,
-        createdAt: new Date().toISOString()
-      })
-      const newHouse = { id: docRef.id, ...houseData }
-      houses.value.push(newHouse)
-      return newHouse
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function updateHouse(id, houseData) {
-    try {
-      await updateDoc(doc(db, 'houses', id), houseData)
-      const index = houses.value.findIndex(h => h.id === id)
-      if (index !== -1) {
-        houses.value[index] = { ...houses.value[index], ...houseData }
-      }
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function deleteHouse(id) {
-    try {
-      const batch = writeBatch(db)
-      
-      // Find sims in this house
-      const houseSims = sims.value.filter(s => s.houseId === id)
-      const houseSimIds = houseSims.map(s => s.id)
-      
-      // Delete relationships involving these sims
-      const affectedRels = relationships.value.filter(r => 
-        houseSimIds.includes(r.sim1Id) || houseSimIds.includes(r.sim2Id)
-      )
-      affectedRels.forEach(r => batch.delete(doc(db, 'relationships', r.id)))
-      
-      // Delete diary entries for these sims
-      const affectedDiary = diaryEntries.value.filter(d => houseSimIds.includes(d.simId))
-      affectedDiary.forEach(d => batch.delete(doc(db, 'diary', d.id)))
-      
-      // Delete the sims
-      houseSims.forEach(s => batch.delete(doc(db, 'sims', s.id)))
-      
-      // Delete the house
-      batch.delete(doc(db, 'houses', id))
-      
-      await batch.commit()
-      
-      // Update local state
-      relationships.value = relationships.value.filter(r => !affectedRels.find(ar => ar.id === r.id))
-      diaryEntries.value = diaryEntries.value.filter(d => !affectedDiary.find(ad => ad.id === d.id))
-      sims.value = sims.value.filter(s => !houseSimIds.includes(s.id))
-      houses.value = houses.value.filter(h => h.id !== id)
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
+  function deleteHouse(id) {
+    remove({ ...simsAndTheirData(getSimsByHouse.value(id).map(s => s.id)), houses: [id] })
   }
 
   // Actions - Sims
-  async function fetchSims() {
-    isLoading.value = true
-    try {
-      const snapshot = await getDocs(collection(db, 'sims'))
-      sims.value = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(s => matchesProfile(s.profileId))
-    } catch (err) {
-      error.value = err.message
-    } finally {
-      isLoading.value = false
-    }
-  }
+  const addSim = (data) => add('sims', inActiveProfile(data))
+  const updateSim = (id, data) => update('sims', id, data)
+  const deleteSim = (id) => remove(simsAndTheirData([id]))
 
-  async function addSim(simData) {
-    try {
-      const docRef = await addDoc(collection(db, 'sims'), {
-        ...simData,
-        profileId: activeProfileId.value,
-        createdAt: new Date().toISOString()
-      })
-      const newSim = { id: docRef.id, ...simData }
-      sims.value.push(newSim)
-      return newSim
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function updateSim(id, simData) {
-    try {
-      await updateDoc(doc(db, 'sims', id), simData)
-      const index = sims.value.findIndex(s => s.id === id)
-      if (index !== -1) {
-        sims.value[index] = { ...sims.value[index], ...simData }
-      }
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function deleteSim(id) {
-    try {
-      const batch = writeBatch(db)
-      
-      // Delete relationships involving this sim from Firestore
-      const affectedRels = relationships.value.filter(r => r.sim1Id === id || r.sim2Id === id)
-      affectedRels.forEach(r => batch.delete(doc(db, 'relationships', r.id)))
-      
-      // Delete diary entries for this sim from Firestore
-      const affectedDiary = diaryEntries.value.filter(d => d.simId === id)
-      affectedDiary.forEach(d => batch.delete(doc(db, 'diary', d.id)))
-      
-      // Delete the sim
-      batch.delete(doc(db, 'sims', id))
-      
-      await batch.commit()
-      
-      // Update local state
-      sims.value = sims.value.filter(s => s.id !== id)
-      relationships.value = relationships.value.filter(r => r.sim1Id !== id && r.sim2Id !== id)
-      diaryEntries.value = diaryEntries.value.filter(d => d.simId !== id)
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  // Actions - Relationships
-  async function fetchRelationships() {
-    try {
-      const snapshot = await getDocs(collection(db, 'relationships'))
-      relationships.value = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(r => matchesProfile(r.profileId))
-    } catch (err) {
-      error.value = err.message
-    }
-  }
-
-  async function addRelationship(relationData) {
-    try {
-      const docRef = await addDoc(collection(db, 'relationships'), {
-        ...relationData,
-        profileId: activeProfileId.value,
-        createdAt: new Date().toISOString()
-      })
-      const newRelation = { id: docRef.id, ...relationData }
-      relationships.value.push(newRelation)
-      return newRelation
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function deleteRelationship(id) {
-    try {
-      await deleteDoc(doc(db, 'relationships', id))
-      relationships.value = relationships.value.filter(r => r.id !== id)
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  // Actions - Diary
-  async function fetchDiaryEntries() {
-    try {
-      const snapshot = await getDocs(collection(db, 'diary'))
-      diaryEntries.value = snapshot.docs
-        .map(doc => ({ id: doc.id, ...doc.data() }))
-        .filter(d => matchesProfile(d.profileId))
-    } catch (err) {
-      error.value = err.message
-    }
-  }
-
-  async function addDiaryEntry(entryData) {
-    try {
-      const docRef = await addDoc(collection(db, 'diary'), {
-        ...entryData,
-        profileId: activeProfileId.value,
-        createdAt: new Date().toISOString()
-      })
-      const newEntry = { id: docRef.id, ...entryData }
-      diaryEntries.value.push(newEntry)
-      return newEntry
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function deleteDiaryEntry(id) {
-    try {
-      await deleteDoc(doc(db, 'diary', id))
-      diaryEntries.value = diaryEntries.value.filter(d => d.id !== id)
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
-  }
+  // Actions - Relationships and diary
+  const addRelationship = (data) => add('relationships', inActiveProfile(data))
+  const deleteRelationship = (id) => remove({ relationships: [id] })
+  const addDiaryEntry = (data) => add('diary', inActiveProfile(data))
+  const deleteDiaryEntry = (id) => remove({ diary: [id] })
 
   // Image upload
   async function uploadImage(file, path) {
@@ -394,89 +196,52 @@ export const useSimsStore = defineStore('sims', () => {
       const url = await getDownloadURL(imageRef)
       return url
     } catch (err) {
-      error.value = err.message
+      console.error('Could not upload image:', err)
       throw err
     }
   }
 
-  // Initialize - fetch all data
-  async function initializeData() {
-    isLoading.value = true
-    try {
-      await fetchProfiles()
-      await Promise.all([
-        fetchWorlds(),
-        fetchHouses(),
-        fetchSims(),
-        fetchRelationships(),
-        fetchDiaryEntries()
-      ])
-    } catch (err) {
-      error.value = err.message
-    } finally {
-      isLoading.value = false
-    }
+  // Loading
+  // Reads all data. Called again it uses what is already in memory, until it is five minutes old.
+  function initializeData() {
+    if (loading) return loading
+    if (Date.now() - loadedAt < FRESH_FOR_MS || waiting.value.length > 0) return Promise.resolve()
+    loading = readAll().finally(() => { loading = null })
+    return loading
+  }
+
+  async function readAll() {
+    // A collection that can't be read keeps what it had, so the others still show
+    const results = await Promise.allSettled(COLLECTIONS.map(name => getDocs(collection(db, name))))
+    const read = {}
+    let error = null
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') {
+        read[COLLECTIONS[i]] = result.value.docs.map(d => ({ id: d.id, ...d.data() }))
+      } else {
+        console.error(`Could not read ${COLLECTIONS[i]}:`, result.reason)
+        error = result.reason
+      }
+    })
+    saved.value = { ...saved.value, ...read }
+    loadError.value = error ? error.message : null
+    loadedAt = error ? 0 : Date.now()
+    isLoading.value = false
   }
 
   // Profiles
-  async function fetchProfiles() {
-    try {
-      const snapshot = await getDocs(collection(db, 'profiles'))
-      profiles.value = snapshot.docs.map(d => ({ id: d.id, ...d.data() }))
-      // Ensure we always have a default profile entry
-      if (!profiles.value.find(p => p.id === 'default')) {
-        profiles.value.unshift({ id: 'default', name: 'Default Save', createdAt: new Date().toISOString() })
-      }
-    } catch (err) {
-      error.value = err.message
-    }
-  }
+  const addProfile = (name) => add('profiles', { name, createdAt: new Date().toISOString() })
 
-  async function addProfile(name) {
-    try {
-      const data = {
-        name,
-        createdAt: new Date().toISOString()
-      }
-      console.log('Creating profile:', data)
-      const docRef = await addDoc(collection(db, 'profiles'), data)
-      console.log('Profile created with ID:', docRef.id)
-      const newProfile = { id: docRef.id, name, createdAt: data.createdAt }
-      profiles.value.push(newProfile)
-      return newProfile
-    } catch (err) {
-      console.error('addProfile error:', err)
-      error.value = err.message
-      throw err
-    }
-  }
-
-  async function deleteProfile(profileId) {
+  function deleteProfile(profileId) {
     if (profileId === 'default') return
-    try {
-      await deleteDoc(doc(db, 'profiles', profileId))
-      profiles.value = profiles.value.filter(p => p.id !== profileId)
-      // If we deleted the active profile, switch to default
-      if (activeProfileId.value === profileId) {
-        await switchProfile('default')
-      }
-    } catch (err) {
-      error.value = err.message
-      throw err
-    }
+    remove({ profiles: [profileId] })
+    // If we deleted the active profile, switch to default
+    if (activeProfileId.value === profileId) switchProfile('default')
   }
 
-  async function switchProfile(profileId) {
+  function switchProfile(profileId) {
     activeProfileId.value = profileId
     localStorage.setItem('simaja_profile', profileId)
-    // Refetch all data filtered to new profile
-    await Promise.all([
-      fetchWorlds(),
-      fetchHouses(),
-      fetchSims(),
-      fetchRelationships(),
-      fetchDiaryEntries()
-    ])
   }
 
   return {
@@ -489,7 +254,9 @@ export const useSimsStore = defineStore('sims', () => {
     profiles,
     activeProfileId,
     isLoading,
-    error,
+    loadError,
+    failed,
+    hasUnsaved,
     
     // Computed
     getWorldById,
@@ -504,27 +271,23 @@ export const useSimsStore = defineStore('sims', () => {
     plannedSims,
     
     // Actions
-    fetchWorlds,
+    initializeData,
+    retryFailed,
+    dismissFailed,
     addWorld,
     updateWorld,
     deleteWorld,
-    fetchHouses,
     addHouse,
     updateHouse,
     deleteHouse,
-    fetchSims,
     addSim,
     updateSim,
     deleteSim,
-    fetchRelationships,
     addRelationship,
     deleteRelationship,
-    fetchDiaryEntries,
     addDiaryEntry,
     deleteDiaryEntry,
     uploadImage,
-    initializeData,
-    fetchProfiles,
     addProfile,
     deleteProfile,
     switchProfile

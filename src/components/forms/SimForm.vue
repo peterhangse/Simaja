@@ -323,13 +323,13 @@ onMounted(() => {
       status: props.sim.status || 'active',
       concept: props.sim.concept || '',
       interests: (props.sim.interests || []).join(', '),
-      traits: props.sim.traits || [],
+      traits: [...(props.sim.traits || [])],
       aspiration: props.sim.aspiration || '',
       hairColor: props.sim.hairColor || '',
       eyeColor: props.sim.eyeColor || '',
       style: props.sim.style || '',
       career: props.sim.career || '',
-      skills: props.sim.skills || [],
+      skills: [...(props.sim.skills || [])],
       notes: props.sim.notes || ''
     })
     imagePreview.value = props.sim.imageUrl || null

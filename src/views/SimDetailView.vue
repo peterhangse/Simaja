@@ -9,9 +9,11 @@
       </router-link>
 
       <!-- Loading -->
-      <div v-if="!sim" class="text-center py-12">
+      <div v-if="!sim && simsStore.isLoading" class="text-center py-12">
         <div class="animate-spin w-12 h-12 border-4 border-sims2-sky border-t-transparent rounded-full mx-auto"></div>
       </div>
+
+      <p v-else-if="!sim" class="text-center py-12 s2-panel text-sims2-sky">This Sim is not in your save file.</p>
 
       <template v-else>
         <!-- Sim profile card -->

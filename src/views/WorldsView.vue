@@ -48,6 +48,7 @@
           <div class="h-40 bg-gradient-to-br from-sims2-navy to-sims2-panel relative overflow-hidden">
             <img 
               v-if="world.imageUrl" 
+              loading="lazy"
               :src="world.imageUrl" 
               :alt="world.name"
               class="w-full h-full object-cover"

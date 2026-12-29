@@ -125,8 +125,13 @@
         </div>
       </div>
 
+      <!-- Loading -->
+      <div v-if="simsStore.isLoading" class="text-center py-12">
+        <div class="animate-spin w-12 h-12 border-4 border-sims2-sky border-t-transparent rounded-full mx-auto"></div>
+      </div>
+
       <!-- Empty state -->
-      <div v-if="filteredSims.length === 0" class="text-center py-12 s2-panel">
+      <div v-else-if="filteredSims.length === 0" class="text-center py-12 s2-panel">
         <User :size="48" class="mx-auto text-sims2-sky opacity-50" />
         <h3 class="text-xl font-bold text-sims2-gold mt-4 mb-2">
           {{ simsStore.sims.length === 0 ? 'No Sims yet' : 'No Sims match the filter' }}
@@ -155,6 +160,7 @@
           <div class="h-32 bg-gradient-to-br from-sims2-navy to-sims2-panel relative overflow-hidden">
             <img 
               v-if="sim.imageUrl" 
+              loading="lazy"
               :src="sim.imageUrl" 
               :alt="sim.name"
               class="w-full h-full object-cover group-hover:scale-105 transition-transform"
